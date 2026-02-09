@@ -491,6 +491,322 @@ async def save_base64_to_file(data_url_or_base64: str, file_path: str) -> str:
         return f"Error: {str(e)}"
 
 
+# --- Delegación de trabajo pesado a la IA local (para Cursor) ---
+
+@mcp.tool()
+async def delegate_task(
+    task_description: str,
+    context: str = "",
+    model: str = "default",
+    max_tokens: int = 4096,
+    system_hint: str = "",
+) -> str:
+    """Delega una tarea pesada a la IA local en LM Studio. Pensado para que Cursor envíe trabajo costoso (análisis, resúmenes, borradores largos) al modelo local.
+    
+    Args:
+        task_description: Qué debe hacer el modelo (ej: 'Resume este código', 'Genera un plan de tests', 'Explica esta función').
+        context: Contenido opcional sobre el que actuar (ej: contenido de un archivo, spec, logs). Si está vacío solo se envía la tarea.
+        model: Modelo a usar (OpenAI-compat). Usa 'default' para el modelo actualmente cargado en LM Studio.
+        max_tokens: Máximo de tokens a generar (por defecto 4096 para respuestas largas).
+        system_hint: Instrucciones opcionales de sistema (ej: 'Responde en español', 'Sé conciso').
+    
+    Returns:
+        Respuesta del modelo local.
+    """
+    try:
+        system = system_hint or "You are a helpful assistant. Complete the requested task accurately."
+        user_content = task_description
+        if context and context.strip():
+            user_content = f"{task_description}\n\n--- Contexto ---\n{context.strip()}"
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user_content}]
+        log_info(f"delegate_task: sending to model={model}, max_tokens={max_tokens}")
+        response = requests.post(
+            f"{OPENAI_COMPAT}/chat/completions",
+            headers=_api_headers(),
+            json={"model": model, "messages": messages, "temperature": 0.3, "max_tokens": max_tokens},
+            timeout=300,
+        )
+        if response.status_code != 200:
+            return f"Error: LM Studio devolvió {response.status_code}. {response.text}"
+        choices = response.json().get("choices", [])
+        if not choices:
+            return "Error: No se generó respuesta."
+        return choices[0].get("message", {}).get("content", "") or "Error: Respuesta vacía."
+    except Exception as e:
+        log_error(f"Error in delegate_task: {str(e)}")
+        return f"Error: {str(e)}"
+
+
+# --- RAG (Retrieval Augmented Generation) usando solo LM Studio ---
+# Almacén en memoria: colección -> lista de { "text", "embedding" }. Similitud por coseno en Python puro.
+
+_RAG_STORE: Dict[str, List[Dict[str, Any]]] = {}
+
+
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    """Coseno entre dos vectores. Sin dependencias externas."""
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    if na == 0 or nb == 0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _chunk_text(text: str, chunk_size: int = 500, chunk_overlap: int = 50) -> List[str]:
+    """Divide texto en fragmentos con solapamiento."""
+    text = text.strip()
+    if not text:
+        return []
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunk = text[start:end]
+        if chunk.strip():
+            chunks.append(chunk.strip())
+        start = end - chunk_overlap
+    return chunks
+
+
+def _get_embedding_vectors(embedding_model: str, texts: List[str]) -> List[List[float]]:
+    """Obtiene vectores de embedding desde LM Studio. Devuelve lista de vectores."""
+    if not texts:
+        return []
+    response = requests.post(
+        f"{OPENAI_COMPAT}/embeddings",
+        headers=_api_headers(),
+        json={"model": embedding_model, "input": texts},
+        timeout=120,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Embeddings API error: {response.status_code} - {response.text}")
+    data = response.json()
+    out = []
+    for item in sorted(data.get("data", []), key=lambda x: x.get("index", 0)):
+        out.append(item.get("embedding", []))
+    return out
+
+
+@mcp.tool()
+async def rag_add_documents(
+    collection: str,
+    text: str,
+    embedding_model: str,
+    chunk_size: int = 500,
+    chunk_overlap: int = 50,
+) -> str:
+    """Añade documentos a una colección RAG: trocea el texto, genera embeddings con LM Studio y los guarda en memoria.
+    
+    Necesitas un modelo de embeddings cargado en LM Studio (list_models para ver los tipo 'embedding'). La colección se crea si no existe.
+    
+    Args:
+        collection: Nombre de la colección (ej: 'docs', 'codigo').
+        text: Texto a indexar (puede ser contenido de archivos concatenado).
+        embedding_model: Modelo de embeddings en LM Studio (ej: text-embedding-nomic-embed-text-v1.5 o el key que list_models muestre).
+        chunk_size: Tamaño aproximado de cada fragmento en caracteres.
+        chunk_overlap: Solapamiento entre fragmentos.
+    
+    Returns:
+        Mensaje con número de chunks indexados.
+    """
+    try:
+        chunks = _chunk_text(text, chunk_size, chunk_overlap)
+        if not chunks:
+            return "No hay texto para indexar (o quedó vacío tras trocear)."
+        log_info(f"RAG: embedding {len(chunks)} chunks for collection '{collection}'")
+        vectors = _get_embedding_vectors(embedding_model, chunks)
+        if collection not in _RAG_STORE:
+            _RAG_STORE[collection] = []
+        for c, v in zip(chunks, vectors):
+            _RAG_STORE[collection].append({"text": c, "embedding": v})
+        return f"Colección '{collection}': {len(chunks)} fragmentos añadidos. Total en colección: {len(_RAG_STORE[collection])}."
+    except Exception as e:
+        log_error(f"Error in rag_add_documents: {str(e)}")
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def rag_add_file(
+    collection: str,
+    file_path: str,
+    embedding_model: str,
+    chunk_size: int = 500,
+    chunk_overlap: int = 50,
+) -> str:
+    """Indexa un archivo de texto en una colección RAG (lee el contenido y llama a rag_add_documents).
+    
+    Args:
+        collection: Nombre de la colección.
+        file_path: Ruta al archivo (UTF-8).
+        embedding_model: Modelo de embeddings en LM Studio.
+        chunk_size: Tamaño de fragmento en caracteres.
+        chunk_overlap: Solapamiento entre fragmentos.
+    
+    Returns:
+        Mensaje con chunks indexados o error.
+    """
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        return await rag_add_documents(collection, text, embedding_model, chunk_size, chunk_overlap)
+    except FileNotFoundError:
+        return f"Archivo no encontrado: {file_path}"
+    except Exception as e:
+        log_error(f"Error in rag_add_file: {str(e)}")
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def rag_add_folder(
+    collection: str,
+    folder_path: str,
+    embedding_model: str,
+    glob_pattern: str = "*.md",
+    chunk_size: int = 500,
+    chunk_overlap: int = 50,
+    max_files: Optional[int] = None,
+) -> str:
+    """Indexa todos los archivos de una carpeta que coincidan con un patrón (ej. *.md, *.py).
+    
+    Recorre la carpeta de forma recursiva, lee cada archivo como texto UTF-8 y lo añade a la colección.
+    Útil para 'meter' un montón de documentos o un repo de código de una vez.
+    
+    Args:
+        collection: Nombre de la colección.
+        folder_path: Ruta a la carpeta (absoluta o relativa).
+        embedding_model: Modelo de embeddings en LM Studio.
+        glob_pattern: Patrón de nombres (default *.md). Ej: "*.md", "*.py", "*.txt".
+        chunk_size: Tamaño de fragmento en caracteres.
+        chunk_overlap: Solapamiento entre fragmentos.
+        max_files: Límite de archivos a indexar (None = sin límite). Útil para probar.
+    
+    Returns:
+        Resumen: cuántos archivos se indexaron y cuántos fallaron.
+    """
+    import os
+    try:
+        from pathlib import Path
+        root = Path(folder_path)
+        if not root.is_dir():
+            return f"No es una carpeta o no existe: {folder_path}"
+        files = list(root.rglob(glob_pattern))
+        if max_files is not None:
+            files = files[: max_files]
+        if not files:
+            return f"No se encontraron archivos con patrón '{glob_pattern}' en {folder_path}"
+        ok, err = 0, 0
+        for f in files:
+            if not f.is_file():
+                continue
+            try:
+                with open(f, "r", encoding="utf-8", errors="replace") as fp:
+                    text = fp.read()
+                chunks = _chunk_text(text, chunk_size, chunk_overlap)
+                if not chunks:
+                    continue
+                vectors = _get_embedding_vectors(embedding_model, chunks)
+                if collection not in _RAG_STORE:
+                    _RAG_STORE[collection] = []
+                for c, v in zip(chunks, vectors):
+                    _RAG_STORE[collection].append({"text": c, "embedding": v})
+                ok += 1
+            except Exception as e:
+                log_error(f"rag_add_folder skip {f}: {e}")
+                err += 1
+        total_chunks = len(_RAG_STORE.get(collection, []))
+        return f"Indexados {ok} archivos, {err} fallos. Colección '{collection}': {total_chunks} fragmentos en total."
+    except Exception as e:
+        log_error(f"Error in rag_add_folder: {str(e)}")
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def rag_query(
+    collection: str,
+    query: str,
+    llm_model: str,
+    embedding_model: str,
+    top_k: int = 5,
+    system_prompt: str = "",
+) -> str:
+    """Consulta RAG: recupera los fragmentos más relevantes de la colección y pide al LLM una respuesta basada en ese contexto.
+    
+    Usa LM Studio para embeddings (consulta) y para la generación (respuesta). Todo el RAG se hace con este MCP, sin herramientas externas.
+    
+    Args:
+        collection: Nombre de la colección (la que usaste en rag_add_documents).
+        query: Pregunta o tema a consultar.
+        llm_model: Modelo LLM en LM Studio para generar la respuesta (ej: el mismo que usas en chat).
+        embedding_model: Modelo de embeddings para vectorizar la consulta.
+        top_k: Número de fragmentos más similares a incluir como contexto.
+        system_prompt: Instrucciones opcionales (ej: 'Responde solo basándote en el contexto proporcionado').
+    
+    Returns:
+        Respuesta del modelo usando el contexto recuperado.
+    """
+    try:
+        if collection not in _RAG_STORE or not _RAG_STORE[collection]:
+            return f"La colección '{collection}' no existe o está vacía. Usa rag_add_documents primero."
+        query_vectors = _get_embedding_vectors(embedding_model, [query])
+        if not query_vectors:
+            return "Error al obtener embedding de la consulta."
+        qv = query_vectors[0]
+        scored = [
+            (_cosine_similarity(qv, item["embedding"]), item["text"])
+            for item in _RAG_STORE[collection]
+        ]
+        scored.sort(key=lambda x: -x[0])
+        top = scored[:top_k]
+        context = "\n\n---\n\n".join(t for _, t in top)
+        system = system_prompt or "Answer based only on the following context. If the context does not contain enough information, say so."
+        user = f"Context:\n{context}\n\nQuestion: {query}"
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        response = requests.post(
+            f"{OPENAI_COMPAT}/chat/completions",
+            headers=_api_headers(),
+            json={"model": llm_model, "messages": messages, "temperature": 0.2, "max_tokens": 2048},
+            timeout=180,
+        )
+        if response.status_code != 200:
+            return f"Error del LLM: {response.status_code}. {response.text}"
+        choices = response.json().get("choices", [])
+        if not choices:
+            return "Error: No se generó respuesta."
+        return choices[0].get("message", {}).get("content", "") or "Error: Respuesta vacía."
+    except Exception as e:
+        log_error(f"Error in rag_query: {str(e)}")
+        return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def rag_list_collections() -> str:
+    """Lista las colecciones RAG existentes y el número de fragmentos en cada una."""
+    if not _RAG_STORE:
+        return "No hay colecciones RAG. Usa rag_add_documents para crear una."
+    lines = [f"- {name}: {len(docs)} fragmentos" for name, docs in _RAG_STORE.items()]
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def rag_clear(collection: Optional[str] = None) -> str:
+    """Borra una colección RAG o todas si no se indica nombre.
+    
+    Args:
+        collection: Nombre de la colección a borrar. Si se omite, se borran todas.
+    """
+    global _RAG_STORE
+    if collection:
+        if collection not in _RAG_STORE:
+            return f"La colección '{collection}' no existe."
+        _RAG_STORE[collection] = []
+        del _RAG_STORE[collection]
+        return f"Colección '{collection}' borrada."
+    n = sum(len(d) for d in _RAG_STORE.values())
+    _RAG_STORE = {}
+    return f"Todas las colecciones borradas ({n} fragmentos en total)."
+
+
 # --- Bridge log management ---
 
 @mcp.tool()
