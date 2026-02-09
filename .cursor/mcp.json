@@ -1,0 +1,9 @@
+{
+    "mcpServers": {
+        "lmstudio-mcp": {
+            "command": "python",
+            "args": ["C:/Users/dvdjg/Documents/programa/LMStudio-MCP/lmstudio_bridge.py"]
+        }
+    }
+}
+  
