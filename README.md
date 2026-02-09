@@ -143,7 +143,7 @@ All tools are implemented in `lmstudio_bridge.py` and exposed via the MCP server
 | Tool | Description |
 |------|-------------|
 | `chat_completion(prompt, system_prompt="", temperature=0.7, max_tokens=1024)` | Single completion using the OpenAI-compatible endpoint (uses default or specified model). |
-| `chat_v1(..., image_data_urls=None, image_file_paths=None)` | LM Studio v1 chat: stateful (use `previous_response_id` to continue). **Images:** (1) `image_file_paths` — list of file paths, bridge reads and sends as base64 (recommended); (2) `image_data_urls` — list of data URLs or paths (paths are loaded as files); both can be combined. Requires a vision-capable model (see `list_models`). |
+| `chat_v1(..., image_data_urls=None, image_file_paths=None)` | LM Studio v1 chat: stateful (use `previous_response_id` to continue). **Images:** `image_file_paths` (string or JSON array of paths) and/or `image_data_urls` (list or JSON string); bridge tries native v1 first, then falls back to OpenAI-compat vision format if the server rejects the request. Requires a vision-capable model (see `list_models`). |
 | `delegate_task(task_description, context="", model="default", max_tokens=4096, system_hint="")` | Sends a heavy task to the local model; `context` can be large (e.g. file content). Designed for Cursor to offload work to the local AI. |
 
 ### Attachments and files
@@ -201,19 +201,34 @@ Compared to the original minimal bridge, the current `lmstudio_bridge.py` adds:
 
 See [RAG_GUIDE.md](RAG_GUIDE.md) for the RAG workflow and [lmstudio_bridge.py](lmstudio_bridge.py) for the implementation.
 
+### Vision / chat with images
+
+When you send images via `chat_v1` (`image_file_paths` or `image_data_urls`):
+
+1. **First attempt — Native LM Studio v1**  
+   The bridge calls `POST /api/v1/chat` with `input` as an array of parts: `{ "type": "text", "content": "..." }` and `{ "type": "image", "data_url": "data:image/...;base64,..." }`. This preserves stateful chat (e.g. `response_id`, `store`) when the server accepts it.
+
+2. **Fallback — OpenAI-compatible**  
+   If the server responds with **400** and a body containing `invalid_union` or `discriminator` (some LM Studio versions reject the native array format), the bridge automatically retries with `POST /v1/chat/completions` and the standard vision format: `messages[].content` as an array of `{ "type": "text", "text": "..." }` and `{ "type": "image_url", "image_url": { "url": "data:..." } }`. Vision therefore works whether the running LM Studio accepts the native or the OpenAI vision format.
+
+**Requirements:** A vision-capable model must be loaded (e.g. `qwen/qwen3-vl-8b-instruct`). Use `list_models(use_v1=True)` to see which models have `vision` in their type.
+
+**Note for AI clients:** When sending images, pass an **explicit model key** (from `list_models` or `get_current_model`), not `"default"`. The fallback vision endpoint often rejects `"default"` with 404/model_not_found.
+
 ### Recent modifications (chat_v1 images and attachments)
 
 - **`chat_v1`**  
-  - New parameter **`image_file_paths`**: list of file paths; the bridge reads each file and converts it to a data URL before sending. Recommended when the client can pass paths, to avoid moving large base64 strings between tools.  
-  - **`image_data_urls`** can now be a JSON string (for clients that serialize lists as strings); entries that do not start with `data:` are treated as file paths and loaded via the same logic.  
-  - **Mixed use**: `image_file_paths` and `image_data_urls` can be used together; all images are sent with the message.  
-  - Docstring expanded: when to use each option, stateful chat, and vision models.
-- **Internal helpers** (not exposed as MCP tools):  
-  - **`_path_to_data_url(file_path, mime_type)`**: reads a local file and returns a data URL; used by `file_to_data_url` and by image resolution.  
-  - **`_resolve_image_attachments(image_data_urls, image_file_paths)`**: builds a single list of data URLs from both parameters, normalizing strings/lists and resolving paths.
+  - **`image_file_paths`** is a **single string**: one path or a **JSON array string** for multiple images (e.g. `"[\"a.png\", \"b.png\"]"`). The bridge parses it and loads each file as base64.  
+  - **`image_data_urls`** type: `Optional[Union[List[str], str]]` — list or JSON string; entries that do not start with `data:` are treated as file paths and loaded.  
+  - **Vision API:** Native v1 is tried first for requests with images; on 400 with discriminator/invalid_union, fallback to OpenAI-compat vision format (see **Vision / chat with images** above).  
+  - Mixed use of `image_file_paths` and `image_data_urls` is supported.
+- **Internal `_resolve_image_attachments`**  
+  - **`image_file_paths`** accepted as **string only**. If the string starts with `[`, it is parsed as JSON; on `JSONDecodeError`, fallback to **`ast.literal_eval`**. Only string elements are used as paths.  
+  - **`_path_to_data_url(file_path, mime_type)`**: reads a file and returns a data URL; used for image resolution.
 - **`file_to_data_url`**  
-  - Docstring updated: prefer `chat_v1(image_file_paths=[...])` when possible; document usage with `chat_v1`. Implementation now delegates to `_path_to_data_url` for a single path-to-data-URL implementation.
-- **Bug fix**: Removed a stray quote in `_api_headers()` return value (`"application/json"}"` → `"application/json"`) that caused a syntax error.
+  - Implemented inline (read file + base64). Docstring: prefer `chat_v1(image_file_paths=path)` with a path string (or JSON array string for several images).
+- **Types**: `Union` from `typing` for parameters that accept list or string.
+- **Bug fix**: Removed a stray quote in `_api_headers()` return value that caused a syntax error.
 
 ## Deployment Options
 
@@ -234,6 +249,7 @@ This project supports multiple deployment methods:
 - Model responses are limited by the capabilities of your locally loaded model.
 - **RAG**: Store is in-memory only; collections are lost when the MCP server restarts. Re-index after restart or add your own persistence layer.
 - **Attachments**: LM Studio does not expose conversation attachments for download; use `save_base64_to_file` when you already have base64 content.
+- **Vision**: When the native v1 chat API rejects image input (400 with discriminator error), the bridge falls back to the OpenAI-compatible vision format; stateful chat (e.g. `response_id`) is then only available when the native request succeeds.
 
 ## Troubleshooting
 
