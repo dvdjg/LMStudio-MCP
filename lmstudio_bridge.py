@@ -54,6 +54,21 @@ def _api_headers() -> Dict[str, str]:
     return {"Content-Type": "application/json"}
 
 
+def _path_to_data_url(file_path: str, mime_type: Optional[str] = None) -> str:
+    """Read a local file and return it as a data URL. Used internally for image_file_paths."""
+    import mimetypes
+    path = file_path.strip()
+    if not path:
+        raise ValueError("Empty file path")
+    if not mime_type:
+        mime_type, _ = mimetypes.guess_type(path)
+    mime_type = mime_type or "application/octet-stream"
+    with open(path, "rb") as f:
+        raw = f.read()
+    b64 = base64.standard_b64encode(raw).decode("ascii")
+    return f"data:{mime_type};base64,{b64}"
+
+
 @mcp.tool()
 async def health_check() -> str:
     """Check if LM Studio API is accessible.
@@ -352,6 +367,59 @@ async def chat_completion(prompt: str, system_prompt: str = "", temperature: flo
         return f"Error generating completion: {str(e)}"
 
 
+def _resolve_image_attachments(
+    image_data_urls: Optional[List[str]] = None,
+    image_file_paths: Optional[List[str]] = None,
+) -> List[str]:
+    """Build a single list of data URLs from image_data_urls and/or image_file_paths.
+    - image_data_urls: items that start with 'data:' are used as-is; other items are treated as file paths and loaded.
+    - image_data_urls may be received as a string (e.g. from some MCP clients); we try json.loads, or single path.
+    - image_file_paths: each path is read and converted to a data URL.
+    """
+    data_urls: List[str] = []
+
+    # Normalize image_data_urls: might be list or string (client serialization)
+    if image_data_urls is not None:
+        if isinstance(image_data_urls, str):
+            s = image_data_urls.strip()
+            if s:
+                try:
+                    image_data_urls = json.loads(s)
+                except json.JSONDecodeError:
+                    image_data_urls = [s]
+            else:
+                image_data_urls = []
+        if isinstance(image_data_urls, list):
+            for item in image_data_urls:
+                if not item:
+                    continue
+                s = (item if isinstance(item, str) else str(item)).strip()
+                if s.startswith("data:"):
+                    data_urls.append(s)
+                else:
+                    try:
+                        data_urls.append(_path_to_data_url(s))
+                    except Exception as e:
+                        log_error(f"chat_v1: skip invalid path/data URL: {s!r} - {e}")
+
+    if image_file_paths is not None:
+        paths_list: List[str] = (
+            [image_file_paths] if isinstance(image_file_paths, str) else list(image_file_paths)
+        )
+        for path in paths_list:
+            if not path:
+                continue
+            p = (path if isinstance(path, str) else str(path)).strip()
+            try:
+                data_urls.append(_path_to_data_url(p))
+            except FileNotFoundError:
+                log_error(f"chat_v1: file not found: {p}")
+            except Exception as e:
+                log_error(f"chat_v1: error reading file {p!r}: {e}")
+
+    return data_urls
+
+
 @mcp.tool()
 async def chat_v1(
     model: str,
@@ -362,30 +430,45 @@ async def chat_v1(
     temperature: Optional[float] = None,
     max_output_tokens: Optional[int] = None,
     image_data_urls: Optional[List[str]] = None,
+    image_file_paths: Optional[List[str]] = None,
 ) -> str:
-    """Chat with a model using LM Studio v1 API: stateful conversations and optional image attachments.
+    """Chat with a model using LM Studio v1 API (stateful chat and optional image attachments).
     
-    Supports stateful chat (pass previous_response_id to continue) and sending images as base64 data URLs.
-    Use image_data_urls to attach images (e.g. from file_to_data_url or inline data:image/...;base64,...).
+    **How to attach images (use one of these):**
+    
+    1. **By file path (recommended)** — Use `image_file_paths` with a list of absolute or relative paths:
+       - Example: `image_file_paths: ["C:/Users/me/doc/pag121.png"]` or `["incoming/temp/pag121.png"]`
+       - The bridge reads the file and sends it as base64. Works well when the client has trouble passing large data URLs.
+    
+    2. **By data URL** — Use `image_data_urls` with a list of strings like `data:image/png;base64,...`:
+       - Get a data URL with the `file_to_data_url` tool first (pass the image path), then pass the returned string in this list.
+       - Or pass a single file path as the only element: the bridge treats non-data URL strings as file paths and loads them.
+    
+    3. **Mixed** — You can combine `image_file_paths` and `image_data_urls`; all images are sent with the message.
+    
+    **Stateful chat:** Set `store: True` (default); the response includes `response_id`. To continue the thread, pass that `previous_response_id` in the next call.
+    
+    **Vision models:** Use a model with vision capability (see list_models; type shows "vision"). Example: `qwen/qwen3-vl-8b-instruct`.
     
     Args:
-        model: Model key/instance to use (e.g. from list_models).
+        model: Model key/instance to use (e.g. from list_models). Must be loaded and support vision if you send images.
         input_text: The user message text.
         system_prompt: Optional system instructions.
-        previous_response_id: Optional response_id from a previous call to continue the thread (must start with resp_).
-        store: Whether to store the chat and return a response_id for continuation.
+        previous_response_id: Optional; response_id from a previous call to continue the thread (must start with resp_).
+        store: Whether to store the chat and return a response_id for continuation (default True).
         temperature: Optional sampling temperature [0, 1].
         max_output_tokens: Optional max tokens to generate.
-        image_data_urls: Optional list of image data URLs (data:image/...;base64,...) to attach to the message.
+        image_data_urls: Optional list of image data URLs (data:image/...;base64,...), or paths (loaded as files). May be passed as JSON string by some clients.
+        image_file_paths: Optional list of file paths to attach as images (read and converted to data URL by the bridge).
     
     Returns:
-        JSON with output messages, stats, and response_id (when store=True). Extract text from output[].content.
+        Response text plus optional response_id and stats. Extract content from the message lines; use response_id for the next turn.
     """
     try:
-        if image_data_urls:
-            # Build input as array: message + image(s)
+        data_urls = _resolve_image_attachments(image_data_urls=image_data_urls, image_file_paths=image_file_paths)
+        if data_urls:
             input_parts = [{"type": "message", "content": input_text}]
-            for data_url in image_data_urls:
+            for data_url in data_urls:
                 data_url = data_url.strip()
                 if not data_url.startswith("data:"):
                     data_url = f"data:image/png;base64,{data_url}" if data_url else ""
@@ -433,25 +516,25 @@ async def chat_v1(
 
 @mcp.tool()
 async def file_to_data_url(file_path: str, mime_type: Optional[str] = None) -> str:
-    """Read a local file (e.g. image) and return it as a data URL for use in chat_v1 image_data_urls.
+    """Read a local file (e.g. image) and return it as a data URL.
+    
+    **When to use:**
+    - If you need the image in chat_v1 and your client can pass a **file path**, prefer using `chat_v1` with `image_file_paths: [file_path]` instead of calling this tool first. That avoids moving large base64 strings between tools.
+    - Use this tool when you explicitly need a data URL string (e.g. to pass to another system, or when you must use `image_data_urls` and the client supports passing the returned string in a list).
+    
+    **Usage with chat_v1:** Either (1) call this with the image path, then pass the returned string in `chat_v1(image_data_urls=[...])`, or (2) skip this and call `chat_v1(image_file_paths=[file_path])` directly.
     
     Args:
-        file_path: Absolute or relative path to the file.
+        file_path: Absolute or relative path to the file (e.g. C:/Users/me/image.png or incoming/temp/pag121.png).
         mime_type: Optional MIME type (e.g. image/png, image/jpeg). Guessed from extension if omitted.
     
     Returns:
-        data:...;base64,... string or error message.
+        A data URL string (data:image/...;base64,...) or an error message if the file cannot be read.
     """
     try:
-        import mimetypes
-        path = file_path
-        if not mime_type:
-            mime_type, _ = mimetypes.guess_type(path)
-        mime_type = mime_type or "application/octet-stream"
-        with open(path, "rb") as f:
-            raw = f.read()
-        b64 = base64.standard_b64encode(raw).decode("ascii")
-        return f"data:{mime_type};base64,{b64}"
+        return _path_to_data_url(file_path.strip(), mime_type)
+    except ValueError as e:
+        return f"Error: {e}"
     except FileNotFoundError:
         return f"Error: File not found: {file_path}"
     except Exception as e:
