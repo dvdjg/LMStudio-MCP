@@ -466,8 +466,12 @@ async def chat_v1(
     
     **Vision models:** Use a model with vision capability (see list_models; type shows "vision"). Example: `qwen/qwen3-vl-8b-instruct`.
     
+    **Model parameter when sending images:** Use an explicit model key (e.g. from list_models or get_current_model), not "default". The fallback vision path (OpenAI-compatible endpoint) often does not accept "default" and returns 404/model_not_found. So when attaching images, call get_current_model or list_models first and pass the returned model id (e.g. `qwen/qwen3-vl-8b-instruct`).
+    
+    **Vision API behaviour:** When images are present, the bridge first calls the native LM Studio v1 chat API with an input array (text + image parts). If the server responds with 400 and "Invalid discriminator" (some LM Studio versions reject that format), the bridge automatically retries using the OpenAI-compatible endpoint (`/v1/chat/completions`) with the standard vision content format (text + image_url). So vision works regardless of which format the running LM Studio accepts.
+    
     Args:
-        model: Model key/instance to use (e.g. from list_models). Must be loaded and support vision if you send images.
+        model: Model key/instance to use (e.g. from list_models). Must be loaded and support vision if you send images. Use explicit key (not "default") when attaching images.
         input_text: The user message text.
         system_prompt: Optional system instructions.
         previous_response_id: Optional; response_id from a previous call to continue the thread (must start with resp_).
@@ -483,46 +487,90 @@ async def chat_v1(
     try:
         data_urls = _resolve_image_attachments(image_data_urls=image_data_urls, image_file_paths=image_file_paths)
         if data_urls:
-            # API v1 expects discriminator "text" | "image" for input parts; text part uses key "text"
-            input_parts = [{"type": "text", "text": input_text}]
+            # --- Vision: try native v1 first, then fallback to OpenAI-compat ---
+            # Native API: input = array of { type: "text", content } and { type: "image", data_url }
+            # (Some LM Studio versions reject this with "Invalid discriminator"; then we use OpenAI format.)
+            input_parts = [{"type": "text", "content": input_text}]
             for data_url in data_urls:
-                data_url = data_url.strip()
-                if not data_url.startswith("data:"):
-                    data_url = f"data:image/png;base64,{data_url}" if data_url else ""
-                if data_url:
-                    input_parts.append({"type": "image", "data_url": data_url})
-            body_input = input_parts
+                d = data_url.strip()
+                if not d.startswith("data:"):
+                    d = f"data:image/png;base64,{d}" if d else ""
+                if d:
+                    input_parts.append({"type": "image", "data_url": d})
+            body = {
+                "model": model,
+                "input": input_parts,
+                "store": store,
+            }
+            if system_prompt:
+                body["system_prompt"] = system_prompt
+            if previous_response_id:
+                body["previous_response_id"] = previous_response_id
+            if temperature is not None:
+                body["temperature"] = temperature
+            if max_output_tokens is not None:
+                body["max_output_tokens"] = max_output_tokens
+            response = requests.post(
+                f"{API_V1}/chat",
+                headers=_api_headers(),
+                json=body,
+                timeout=300,
+            )
+            if response.status_code == 400 and ("invalid_union" in response.text or "discriminator" in response.text.lower()):
+                log_info("chat_v1: native API rejected vision input, using OpenAI-compat chat/completions as fallback")
+                content = [{"type": "text", "text": input_text}]
+                for data_url in data_urls:
+                    d = data_url.strip()
+                    if d.startswith("data:"):
+                        content.append({"type": "image_url", "image_url": {"url": d}})
+                oai_body = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                    "max_tokens": body.get("max_output_tokens") or 2048,
+                    "temperature": body.get("temperature") if body.get("temperature") is not None else 0.7,
+                }
+                if system_prompt:
+                    oai_body["messages"] = [{"role": "system", "content": system_prompt}] + oai_body["messages"]
+                response = requests.post(
+                    f"{OPENAI_COMPAT}/chat/completions",
+                    headers=_api_headers(),
+                    json=oai_body,
+                    timeout=300,
+                )
         else:
-            body_input = input_text
-        body = {
-            "model": model,
-            "input": body_input,
-            "store": store,
-        }
-        if system_prompt:
-            body["system_prompt"] = system_prompt
-        if previous_response_id:
-            body["previous_response_id"] = previous_response_id
-        if temperature is not None:
-            body["temperature"] = temperature
-        if max_output_tokens is not None:
-            body["max_output_tokens"] = max_output_tokens
-        response = requests.post(
-            f"{API_V1}/chat",
-            headers=_api_headers(),
-            json=body,
-            timeout=300,
-        )
+            body = {
+                "model": model,
+                "input": input_text,
+                "store": store,
+            }
+            if system_prompt:
+                body["system_prompt"] = system_prompt
+            if previous_response_id:
+                body["previous_response_id"] = previous_response_id
+            if temperature is not None:
+                body["temperature"] = temperature
+            if max_output_tokens is not None:
+                body["max_output_tokens"] = max_output_tokens
+            response = requests.post(
+                f"{API_V1}/chat",
+                headers=_api_headers(),
+                json=body,
+                timeout=300,
+            )
         if response.status_code != 200:
             return f"Chat failed. Status: {response.status_code}, body: {response.text}"
         out = response.json()
-        # Return readable summary: response_id + concatenated message contents
+        # Native v1: output[].content, response_id, stats; OpenAI-compat: choices[0].message.content
         lines = []
         if out.get("response_id"):
             lines.append(f"response_id: {out['response_id']}")
         for item in out.get("output", []):
             if item.get("type") == "message" and item.get("content"):
                 lines.append(item["content"])
+        if not lines and out.get("choices"):
+            msg = out["choices"][0].get("message", {})
+            if msg.get("content"):
+                lines.append(msg["content"])
         if out.get("stats"):
             lines.append(f"\n[stats] {json.dumps(out['stats'])}")
         return "\n".join(lines) if lines else json.dumps(out, indent=2)
