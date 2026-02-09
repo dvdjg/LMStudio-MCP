@@ -5,7 +5,7 @@ import json
 import sys
 import base64
 import re
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 
 # Initialize FastMCP server
 mcp = FastMCP("lmstudio-bridge")
@@ -368,8 +368,8 @@ async def chat_completion(prompt: str, system_prompt: str = "", temperature: flo
 
 
 def _resolve_image_attachments(
-    image_data_urls: Optional[List[str]] = None,
-    image_file_paths: Optional[List[str]] = None,
+    image_data_urls: Optional[Union[List[str], str]] = None,
+    image_file_paths: Optional[str] = None,
 ) -> List[str]:
     """Build a single list of data URLs from image_data_urls and/or image_file_paths.
     - image_data_urls: items that start with 'data:' are used as-is; other items are treated as file paths and loaded.
@@ -403,9 +403,24 @@ def _resolve_image_attachments(
                         log_error(f"chat_v1: skip invalid path/data URL: {s!r} - {e}")
 
     if image_file_paths is not None:
-        paths_list: List[str] = (
-            [image_file_paths] if isinstance(image_file_paths, str) else list(image_file_paths)
-        )
+        s = (image_file_paths if isinstance(image_file_paths, str) else str(image_file_paths)).strip()
+        if not s:
+            paths_list = []
+        elif s.startswith("["):
+            try:
+                paths_list = json.loads(s)
+            except json.JSONDecodeError:
+                try:
+                    import ast
+                    paths_list = ast.literal_eval(s)  # e.g. "['path1', 'path2']"
+                except (ValueError, SyntaxError):
+                    paths_list = [s]
+            if not isinstance(paths_list, list):
+                paths_list = [s]
+            # Keep only string elements (ignore numbers etc. from malformed JSON)
+            paths_list = [p for p in paths_list if isinstance(p, str) and p.strip()]
+        else:
+            paths_list = [s]
         for path in paths_list:
             if not path:
                 continue
@@ -429,16 +444,17 @@ async def chat_v1(
     store: bool = True,
     temperature: Optional[float] = None,
     max_output_tokens: Optional[int] = None,
-    image_data_urls: Optional[List[str]] = None,
-    image_file_paths: Optional[List[str]] = None,
+    image_data_urls: Optional[Union[List[str], str]] = None,
+    image_file_paths: Optional[str] = None,
 ) -> str:
     """Chat with a model using LM Studio v1 API (stateful chat and optional image attachments).
     
     **How to attach images (use one of these):**
     
-    1. **By file path (recommended)** — Use `image_file_paths` with a list of absolute or relative paths:
-       - Example: `image_file_paths: ["C:/Users/me/doc/pag121.png"]` or `["incoming/temp/pag121.png"]`
-       - The bridge reads the file and sends it as base64. Works well when the client has trouble passing large data URLs.
+    1. **By file path (recommended)** — Use `image_file_paths` with a single path (string) or a JSON array string:
+       - Example: `image_file_paths: "C:/Users/me/doc/pag121.png"` or `"incoming/temp/pag121.png"`
+       - For multiple images: `image_file_paths: "[\"path1.png\", \"path2.png\"]"` (JSON array as string).
+       - The bridge reads the file(s) and sends as base64. Use this when the client cannot pass list parameters correctly.
     
     2. **By data URL** — Use `image_data_urls` with a list of strings like `data:image/png;base64,...`:
        - Get a data URL with the `file_to_data_url` tool first (pass the image path), then pass the returned string in this list.
@@ -459,7 +475,7 @@ async def chat_v1(
         temperature: Optional sampling temperature [0, 1].
         max_output_tokens: Optional max tokens to generate.
         image_data_urls: Optional list of image data URLs (data:image/...;base64,...), or paths (loaded as files). May be passed as JSON string by some clients.
-        image_file_paths: Optional list of file paths to attach as images (read and converted to data URL by the bridge).
+        image_file_paths: Optional; single file path (string) or JSON array of paths as string (e.g. "[\"a.png\", \"b.png\"]"). Read and converted to data URL by the bridge.
     
     Returns:
         Response text plus optional response_id and stats. Extract content from the message lines; use response_id for the next turn.
@@ -467,7 +483,8 @@ async def chat_v1(
     try:
         data_urls = _resolve_image_attachments(image_data_urls=image_data_urls, image_file_paths=image_file_paths)
         if data_urls:
-            input_parts = [{"type": "message", "content": input_text}]
+            # API v1 expects discriminator "text" | "image" for input parts; text part uses key "text"
+            input_parts = [{"type": "text", "text": input_text}]
             for data_url in data_urls:
                 data_url = data_url.strip()
                 if not data_url.startswith("data:"):
@@ -522,7 +539,7 @@ async def file_to_data_url(file_path: str, mime_type: Optional[str] = None) -> s
     - If you need the image in chat_v1 and your client can pass a **file path**, prefer using `chat_v1` with `image_file_paths: [file_path]` instead of calling this tool first. That avoids moving large base64 strings between tools.
     - Use this tool when you explicitly need a data URL string (e.g. to pass to another system, or when you must use `image_data_urls` and the client supports passing the returned string in a list).
     
-    **Usage with chat_v1:** Either (1) call this with the image path, then pass the returned string in `chat_v1(image_data_urls=[...])`, or (2) skip this and call `chat_v1(image_file_paths=[file_path])` directly.
+    **Usage with chat_v1:** Either (1) call this with the image path, then pass the returned string in `chat_v1(image_data_urls=[...])`, or (2) skip this and call `chat_v1(image_file_paths=file_path)` with a path string (or a JSON array string for multiple images).
     
     Args:
         file_path: Absolute or relative path to the file (e.g. C:/Users/me/image.png or incoming/temp/pag121.png).
@@ -532,9 +549,15 @@ async def file_to_data_url(file_path: str, mime_type: Optional[str] = None) -> s
         A data URL string (data:image/...;base64,...) or an error message if the file cannot be read.
     """
     try:
-        return _path_to_data_url(file_path.strip(), mime_type)
-    except ValueError as e:
-        return f"Error: {e}"
+        import mimetypes
+        path = file_path
+        if not mime_type:
+            mime_type, _ = mimetypes.guess_type(path)
+        mime_type = mime_type or "application/octet-stream"
+        with open(path, "rb") as f:
+            raw = f.read()
+        b64 = base64.standard_b64encode(raw).decode("ascii")
+        return f"data:{mime_type};base64,{b64}"
     except FileNotFoundError:
         return f"Error: File not found: {file_path}"
     except Exception as e:

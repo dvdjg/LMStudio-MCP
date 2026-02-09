@@ -143,14 +143,14 @@ All tools are implemented in `lmstudio_bridge.py` and exposed via the MCP server
 | Tool | Description |
 |------|-------------|
 | `chat_completion(prompt, system_prompt="", temperature=0.7, max_tokens=1024)` | Single completion using the OpenAI-compatible endpoint (uses default or specified model). |
-| `chat_v1(model, input_text, system_prompt="", previous_response_id=None, store=True, temperature=None, max_output_tokens=None, image_data_urls=None)` | LM Studio v1 chat: stateful (use `previous_response_id` to continue), optional images via `image_data_urls` (list of base64 data URLs). |
+| `chat_v1(..., image_data_urls=None, image_file_paths=None)` | LM Studio v1 chat: stateful (use `previous_response_id` to continue). **Images:** (1) `image_file_paths` — list of file paths, bridge reads and sends as base64 (recommended); (2) `image_data_urls` — list of data URLs or paths (paths are loaded as files); both can be combined. Requires a vision-capable model (see `list_models`). |
 | `delegate_task(task_description, context="", model="default", max_tokens=4096, system_hint="")` | Sends a heavy task to the local model; `context` can be large (e.g. file content). Designed for Cursor to offload work to the local AI. |
 
 ### Attachments and files
 
 | Tool | Description |
 |------|-------------|
-| `file_to_data_url(file_path, mime_type=None)` | Reads a file and returns a `data:...;base64,...` URL for use in `chat_v1(image_data_urls=[...])`. |
+| `file_to_data_url(file_path, mime_type=None)` | Reads a file and returns a `data:...;base64,...` URL. Prefer `chat_v1(image_file_paths=[path])` when attaching images so the bridge reads the file directly and avoids large base64 in tool chains. |
 | `save_base64_to_file(data_url_or_base64, file_path)` | Decodes a data URL or raw base64 and writes to a file (e.g. save images from responses). |
 
 ### Embeddings
@@ -200,6 +200,20 @@ Compared to the original minimal bridge, the current `lmstudio_bridge.py` adds:
 - **Logs**: In-memory log buffer plus `get_bridge_logs`, `set_bridge_log_level`, `clear_bridge_logs`.
 
 See [RAG_GUIDE.md](RAG_GUIDE.md) for the RAG workflow and [lmstudio_bridge.py](lmstudio_bridge.py) for the implementation.
+
+### Recent modifications (chat_v1 images and attachments)
+
+- **`chat_v1`**  
+  - New parameter **`image_file_paths`**: list of file paths; the bridge reads each file and converts it to a data URL before sending. Recommended when the client can pass paths, to avoid moving large base64 strings between tools.  
+  - **`image_data_urls`** can now be a JSON string (for clients that serialize lists as strings); entries that do not start with `data:` are treated as file paths and loaded via the same logic.  
+  - **Mixed use**: `image_file_paths` and `image_data_urls` can be used together; all images are sent with the message.  
+  - Docstring expanded: when to use each option, stateful chat, and vision models.
+- **Internal helpers** (not exposed as MCP tools):  
+  - **`_path_to_data_url(file_path, mime_type)`**: reads a local file and returns a data URL; used by `file_to_data_url` and by image resolution.  
+  - **`_resolve_image_attachments(image_data_urls, image_file_paths)`**: builds a single list of data URLs from both parameters, normalizing strings/lists and resolving paths.
+- **`file_to_data_url`**  
+  - Docstring updated: prefer `chat_v1(image_file_paths=[...])` when possible; document usage with `chat_v1`. Implementation now delegates to `_path_to_data_url` for a single path-to-data-URL implementation.
+- **Bug fix**: Removed a stray quote in `_api_headers()` return value (`"application/json"}"` → `"application/json"`) that caused a syntax error.
 
 ## Deployment Options
 
